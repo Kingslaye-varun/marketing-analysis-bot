@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.log
+node_modules/
+.wwebjs_auth/
+.wwebjs_cache/
+meta_ads.db
+*.db.tmp

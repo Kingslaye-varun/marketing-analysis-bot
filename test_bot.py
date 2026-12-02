@@ -9,10 +9,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Ensure a dummy key is present before importing bot for unit tests
+# Ensure unit tests use mock ads.db and dummy Gemini key (not .env live Meta Ads)
 os.environ.setdefault("GEMINI_API_KEY", "test-dummy-gemini-key")
 os.environ.setdefault("LLM_PROVIDER", "gemini")
 os.environ.setdefault("TODAY_OVERRIDE", "2026-12-02")
+os.environ["META_AD_ACCOUNT_ID"] = ""
+os.environ["META_ACCESS_TOKEN"] = ""
+os.environ["DB_PATH"] = "ads.db"
 
 import bot  # noqa: E402
 
@@ -669,3 +672,86 @@ def test_fallback_chain_skips_unconfigured_and_returns_busy_when_all_fail(monkey
     assert mock_post.call_count == 4
     assert "Skipping unconfigured provider=gemini" in caplog.text
     assert "Skipping unconfigured provider=groq" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 15. Meta Marketing API sync (sync_meta_ads) & dynamic schema doc
+# ---------------------------------------------------------------------------
+def test_sync_meta_ads_populates_sqlite(tmp_path):
+    import sync_meta_ads
+
+    target_db = str(tmp_path / "test_meta.db")
+    campaigns_page = SimpleNamespace(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {
+                    "id": "1001",
+                    "name": "Winter Sale",
+                    "effective_status": "ACTIVE",
+                    "objective": "OUTCOME_SALES",
+                }
+            ]
+        },
+    )
+    adsets_page = SimpleNamespace(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {"id": "2001", "campaign_id": "1001", "name": "India 18-35", "daily_budget": "50000"}
+            ]
+        },
+    )
+    insights_page = SimpleNamespace(
+        status_code=200,
+        json=lambda: {
+            "data": [
+                {
+                    "date_start": "2026-12-02",
+                    "campaign_id": "1001",
+                    "campaign_name": "Winter Sale",
+                    "spend": "1234.56",
+                    "impressions": "10000",
+                    "clicks": "250",
+                    "actions": [{"action_type": "purchase", "value": "12"}],
+                }
+            ]
+        },
+    )
+
+    with patch("sync_meta_ads.requests.get", side_effect=[campaigns_page, adsets_page, insights_page]):
+        summary = sync_meta_ads.sync_meta_ads(
+            ad_account_id="999999",
+            access_token="EAA_test_token",
+            db_path=target_db,
+        )
+
+    assert summary["campaigns"] == 1
+    assert summary["ad_sets"] == 1
+    assert summary["daily_spends"] == 1
+
+    con = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True)
+    row = con.execute("SELECT amount_spent, impressions, clicks, conversions FROM daily_spends").fetchone()
+    budget = con.execute("SELECT daily_budget FROM ad_sets").fetchone()[0]
+    con.close()
+    assert row == (1234.56, 10000, 250, 12)
+    assert budget == 500.0
+
+
+def test_dynamic_schema_doc_reads_active_db(tmp_path, monkeypatch):
+    import sync_meta_ads
+
+    target_db = str(tmp_path / "dyn_meta.db")
+    con = sqlite3.connect(target_db)
+    with open("schema.sql", encoding="utf-8") as fh:
+        con.executescript(fh.read())
+    con.execute("INSERT INTO campaigns VALUES (1, 'Real Campaign X', 'Meta', 'active', 'SALES')")
+    con.execute("INSERT INTO daily_spends VALUES (1, '2026-11-01', 1, 500.0, 1000, 50, 5)")
+    con.commit()
+    con.close()
+
+    monkeypatch.setattr(bot, "DB_PATH", target_db)
+    monkeypatch.setattr(bot, "USE_META_ADS", True)
+    doc = bot._dynamic_schema_doc()
+    assert "Real Campaign X (Meta, active)" in doc
+    assert "Data covers 2026-11-01 up to 2026-11-01." in doc

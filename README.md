@@ -92,7 +92,10 @@ By default, `LLM_PROVIDER_ORDER=gemini,groq,ollama`. For every LLM step (`questi
 | `PHONE_NUMBER_ID` | For WhatsApp | *(unset)* | WhatsApp Business Phone Number ID (not the phone digits) |
 | `VERIFY_TOKEN` | For WhatsApp | `my_verify_token` | Custom string matching Meta webhook verification |
 | `GRAPH_VERSION` | No | `v21.0` | Meta Graph API version |
-| `DB_PATH` | No | `ads.db` | Path to SQLite database |
+| `DB_PATH` | No | `ads.db` | Path to SQLite database (defaults to `meta_ads.db` when Meta Ads keys are set) |
+| `META_AD_ACCOUNT_ID` | No | *(unset)* | Meta Ad Account ID for live Marketing API sync into `meta_ads.db` |
+| `META_ACCESS_TOKEN` | No | *(unset)* | Meta Marketing API access token (`ads_read`) |
+| `META_SYNC_TTL` | No | `900` | Seconds between automatic Meta Ads refreshes |
 | `TODAY_OVERRIDE` | No | *(unset)* | Optional `YYYY-MM-DD` pin for "today" (e.g. `2026-12-02`) |
 | `PORT` | No | `5000` | Flask HTTP port |
 
@@ -130,6 +133,18 @@ Test locally without WhatsApp using `/ask`:
 ```powershell
 curl.exe -G http://localhost:5000/ask --data-urlencode "q=What is today's total spend?"
 ```
+
+### Temporary WhatsApp Web Bridge (`whatsapp-web.js`)
+If Meta Cloud API display-name approval (`#131037`) is pending, you can temporarily link your own WhatsApp number using `whatsapp-web.js`:
+```powershell
+# Terminal 1: start the Flask backend
+python bot.py
+
+# Terminal 2: install once and start the WhatsApp Web bridge
+$env:PUPPETEER_SKIP_DOWNLOAD='true'; npm install
+node wa_web_bot.js
+```
+Scan the terminal QR code in WhatsApp (**Linked Devices → Link a device**). You can test by messaging yourself (**Message Yourself**) or receiving private DMs (groups and status updates are ignored). Set `WA_SELF_ONLY=true` to respond only in your self-chat.
 
 Run database audit and automated tests:
 ```powershell

@@ -1,0 +1,14 @@
+{
+  "name": "whatsapp-ads-web-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Temporary WhatsApp Web (whatsapp-web.js) bridge for whatsapp-ads-bot",
+  "main": "wa_web_bot.js",
+  "scripts": {
+    "start": "node wa_web_bot.js"
+  },
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.34.8"
+  }
+}

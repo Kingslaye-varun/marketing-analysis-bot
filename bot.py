@@ -23,7 +23,13 @@ VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "my_verify_token")
 WA_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "")
 GRAPH_VERSION = os.environ.get("GRAPH_VERSION", "v21.0")
-DB_PATH = os.environ.get("DB_PATH", "ads.db")
+META_AD_ACCOUNT_ID = os.environ.get("META_AD_ACCOUNT_ID", "").strip()
+META_ACCESS_TOKEN = os.environ.get("META_ACCESS_TOKEN", "").strip()
+META_DB_PATH = os.environ.get("META_DB_PATH", "meta_ads.db").strip() or "meta_ads.db"
+META_SYNC_TTL = int(os.environ.get("META_SYNC_TTL", "900") or "900")
+USE_META_ADS = bool(META_AD_ACCOUNT_ID and META_ACCESS_TOKEN)
+_explicit_db = os.environ.get("DB_PATH", "").strip()
+DB_PATH = _explicit_db or (META_DB_PATH if USE_META_ADS else "ads.db")
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "").strip().lower()
 LLM_PROVIDER_ORDER = (
     os.environ.get("LLM_PROVIDER_ORDER", "gemini,groq,ollama").strip()
@@ -84,7 +90,7 @@ Today's date is {today} ({weekday}). Use these rules:
 - "last week" = {lw_start} through {lw_end}. "this month" = from {month_start} through today.
 - Month names with no year mean the year of today ({year}).
 - CPC = SUM(amount_spent) * 1.0 / NULLIF(SUM(clicks),0). CTR = clicks/impressions. CPA = spend/conversions.
-- Match campaign names case-insensitively with LIKE '%name%' (use lower() on both sides).
+- Match campaign names case-insensitively: use lower(campaign_name) = lower('name') for an exact campaign name, or GROUP BY campaign_id, campaign_name with LIKE '%name%' so similarly named campaigns (e.g. 'AT TF' vs 'AT TF Final') are shown separately instead of merged.
 - Aggregate with SUM over daily_spends; never average per-row ratios.
 - Round money to 2 decimals. Always include readable column names (campaign_name, platform, etc), and only select the metrics asked for in the question (do not include amount_spent unless spend/cost/CPC/CPA is requested).
 - daily_spends only has campaign_id; JOIN campaigns ON campaigns.campaign_id = daily_spends.campaign_id whenever using campaign_name or platform.
@@ -100,7 +106,7 @@ write a short, clean, accurate reply. Rules:
 - Format money/spend/CPC/CPA values in Indian Rupees (e.g. ₹ with Indian grouping; CPC/CPA with 2 decimals). Keep integer counts (conversions, clicks, impressions) as plain numbers with no ₹ symbol.
 - For lists/rankings use numbered lines like '1. <name> - <exact value from row>'. Max ~10 lines.
 - WhatsApp formatting only: *bold* with single asterisks. No markdown tables or headers.
-- If the rows are empty or all NULL, say no data was found for that request and suggest the available range (Jun 1, 2026 to today).
+- If the rows are empty or all NULL, say no data was found for that request and mention the available DataRange shown in the prompt.
 """
 
 
@@ -108,12 +114,58 @@ def now_date() -> date:
     return date.fromisoformat(TODAY_OVERRIDE) if TODAY_OVERRIDE else date.today()
 
 
+def _db_date_range() -> tuple[str, str]:
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            row = con.execute("SELECT MIN(spend_date), MAX(spend_date) FROM daily_spends").fetchone()
+            if row and row[0] and row[1]:
+                return row[0], row[1]
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return "2026-06-01", now_date().isoformat()
+
+
+def _dynamic_schema_doc() -> str:
+    if not USE_META_ADS and DB_PATH == "ads.db":
+        return SCHEMA_DOC
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "SELECT campaign_name, platform, status FROM campaigns "
+                "ORDER BY status = 'active' DESC, campaign_id DESC LIMIT 40"
+            ).fetchall()
+            dr = con.execute("SELECT MIN(spend_date), MAX(spend_date) FROM daily_spends").fetchone()
+        finally:
+            con.close()
+        if not rows:
+            return SCHEMA_DOC
+        names = ", ".join(f"{r[0]} ({r[1]}, {r[2]})" for r in rows)
+        lo, hi = (dr[0], dr[1]) if (dr and dr[0] and dr[1]) else ("2026-06-01", now_date().isoformat())
+        return (
+            "\nTables (SQLite, all money in INR):\n"
+            "campaigns(campaign_id INTEGER PK, campaign_name TEXT, platform TEXT -- 'Meta' or 'Google',\n"
+            "          status TEXT -- 'active'|'paused'|'ended', objective TEXT)\n"
+            "ad_sets(ad_set_id INTEGER PK, campaign_id INTEGER FK, ad_set_name TEXT,\n"
+            "        targeting_summary TEXT, daily_budget REAL)\n"
+            "daily_spends(id INTEGER PK, spend_date TEXT 'YYYY-MM-DD', campaign_id INTEGER FK,\n"
+            "             amount_spent REAL, impressions INTEGER, clicks INTEGER, conversions INTEGER)\n"
+            f"Campaign names: {names}.\n"
+            f"Data covers {lo} up to {hi}.\n"
+        )
+    except Exception:
+        return SCHEMA_DOC
+
+
 def build_sql_prompt() -> str:
     t = now_date()
     ws = t - timedelta(days=t.weekday())
     lw_start = ws - timedelta(days=7)
     return SQL_SYSTEM.format(
-        schema=SCHEMA_DOC,
+        schema=_dynamic_schema_doc(),
         today=t.isoformat(),
         weekday=t.strftime("%A"),
         yesterday=(t - timedelta(days=1)).isoformat(),
@@ -191,7 +243,7 @@ SQL_RESPONSE_SCHEMA = types.Schema(
 
 def _sanitize_text(text: str) -> str:
     cleaned = str(text)
-    for secret in (GEMINI_API_KEY, GROQ_API_KEY, WA_TOKEN):
+    for secret in (GEMINI_API_KEY, GROQ_API_KEY, WA_TOKEN, META_ACCESS_TOKEN):
         if secret:
             cleaned = cleaned.replace(secret, "[REDACTED]")
     return cleaned
@@ -259,8 +311,10 @@ def _parse_sql_json(raw: str, provider: str) -> dict:
 
 
 def _rows_prompt(question: str, sql: str, rows: list) -> str:
+    lo, hi = _db_date_range()
     return (
         f"Question: {question}\nToday: {now_date().isoformat()}\n"
+        f"DataRange: {lo} to {hi}\n"
         f"SQL: {sql}\nRows (JSON): {json.dumps(rows, default=str)}"
     )
 
@@ -533,12 +587,70 @@ FALLBACK = "I didn't understand that. Could you rephrase? Type *help* to see exa
 BUSY_FALLBACK = "The AI service is busy right now. Please try again in a few seconds."
 
 
+_sync_lock = threading.Lock()
+_last_sync_ts = 0.0
+
+
+def _run_meta_sync(force: bool = False) -> dict | None:
+    global _last_sync_ts
+    if not USE_META_ADS:
+        return None
+    if not _sync_lock.acquire(blocking=force):
+        return None
+    try:
+        if not force and os.path.exists(DB_PATH):
+            age = time.time() - max(_last_sync_ts, os.path.getmtime(DB_PATH))
+            if age < META_SYNC_TTL:
+                return None
+        from sync_meta_ads import sync_meta_ads
+
+        summary = sync_meta_ads(
+            ad_account_id=META_AD_ACCOUNT_ID,
+            access_token=META_ACCESS_TOKEN,
+            graph_version=GRAPH_VERSION,
+            db_path=DB_PATH,
+        )
+        _last_sync_ts = time.time()
+        app.logger.info("Meta Ads synced: %s", summary)
+        return summary
+    finally:
+        _sync_lock.release()
+
+
+def _maybe_refresh_meta_ads():
+    if not USE_META_ADS:
+        return
+    if not os.path.exists(DB_PATH):
+        _run_meta_sync(force=True)
+        return
+    age = time.time() - max(_last_sync_ts, os.path.getmtime(DB_PATH))
+    if age >= META_SYNC_TTL:
+        threading.Thread(target=_run_meta_sync, kwargs={"force": False}, daemon=True).start()
+
+
+def _help_text() -> str:
+    if USE_META_ADS:
+        return (
+            "Hi! I can answer questions about your live Meta Ads spend. Try:\n"
+            "• What is today's total spend?\n"
+            "• Which campaign spent the most this week?\n"
+            "• Top 3 campaigns by conversions in the last 7 days\n"
+            "• Total spend in November\n"
+            "• Average CPC across active campaigns"
+        )
+    return HELP_TEXT
+
+
 def answer(question: str) -> str:
     q = question.strip()
     if not q:
         return FALLBACK
     if q.lower() in {"hi", "hello", "hey", "help", "menu", "start"}:
-        return HELP_TEXT
+        return _help_text()
+    try:
+        _maybe_refresh_meta_ads()
+    except Exception as e:
+        app.logger.warning("Meta Ads refresh failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
     try:
         plan = question_to_sql(q)
     except LLMUnavailableError as e:
@@ -639,10 +751,28 @@ def ask():
     return jsonify(reply=answer(request.args.get("q", "")))
 
 
+@app.route("/sync", methods=["GET", "POST"])
+def sync_route():
+    """Manually trigger a Meta Marketing API -> SQLite refresh."""
+    if not USE_META_ADS:
+        return jsonify(status="skipped", reason="META_AD_ACCOUNT_ID / META_ACCESS_TOKEN not configured"), 400
+    try:
+        summary = _run_meta_sync(force=True)
+        return jsonify(status="ok", summary=summary), 200
+    except Exception as e:
+        app.logger.error("Manual sync failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
+        return jsonify(status="error", error=_sanitize_text(str(e))), 500
+
+
 @app.get("/")
 def health():
     return "ads bot running"
 
 
 if __name__ == "__main__":
+    if USE_META_ADS:
+        try:
+            _run_meta_sync(force=not os.path.exists(DB_PATH))
+        except Exception as e:
+            app.logger.warning("Startup Meta sync failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
