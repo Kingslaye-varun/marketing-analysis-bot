@@ -8,8 +8,9 @@
  *   Terminal 2: node wa_web_bot.js
  */
 const fs = require("fs");
+const path = require("path");
 const qrcode = require("qrcode-terminal");
-const { Client, LocalAuth } = require("whatsapp-web.js");
+const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
 
 const BOT_ASK_URL = process.env.BOT_ASK_URL || "http://127.0.0.1:5000/ask";
 const SELF_ONLY = (process.env.WA_SELF_ONLY || "").toLowerCase() === "true";
@@ -48,12 +49,16 @@ function rememberBotReply(text) {
 async function askBot(question) {
   const url = new URL(BOT_ASK_URL);
   url.searchParams.set("q", question);
+  url.searchParams.set("chart", "1");
   const res = await fetch(url, { signal: AbortSignal.timeout(90_000) });
   if (!res.ok) {
     throw new Error(`Flask /ask returned HTTP ${res.status}`);
   }
   const data = await res.json();
-  return data.reply || "Sorry, I couldn't generate a reply.";
+  return {
+    reply: data.reply || "Sorry, I couldn't generate a reply.",
+    chartPath: data.chart_path || null,
+  };
 }
 
 async function sendReply(target, body) {
@@ -124,8 +129,11 @@ client.on("message_create", async (msg) => {
 
     console.log(`[WA->Bot] from=${msg.from} q=${JSON.stringify(text)}`);
     let reply;
+    let chartPath = null;
     try {
-      reply = await askBot(text);
+      const result = await askBot(text);
+      reply = result.reply;
+      chartPath = result.chartPath;
     } catch (err) {
       console.error("Failed calling Flask /ask:", err.message);
       reply = "Bot backend is not reachable right now. Please make sure `python bot.py` is running.";
@@ -133,6 +141,18 @@ client.on("message_create", async (msg) => {
 
     await sendReply(target, reply);
     console.log(`[Bot->WA] to=${target} (${reply.length} chars)`);
+
+    if (chartPath && fs.existsSync(chartPath)) {
+      try {
+        const caption = "📊 AdPulse Chart";
+        rememberBotReply(caption);
+        const media = MessageMedia.fromFilePath(path.resolve(chartPath));
+        await client.sendMessage(target, media, { caption });
+        console.log(`[Bot->WA] sent chart to=${target}`);
+      } catch (err) {
+        console.warn("Chart send failed:", err.message);
+      }
+    }
   } catch (err) {
     console.error("Error handling WhatsApp message:", err);
   }

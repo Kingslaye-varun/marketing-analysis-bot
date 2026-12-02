@@ -755,3 +755,200 @@ def test_dynamic_schema_doc_reads_active_db(tmp_path, monkeypatch):
     doc = bot._dynamic_schema_doc()
     assert "Real Campaign X (Meta, active)" in doc
     assert "Data covers 2026-11-01 up to 2026-11-01." in doc
+
+
+# ---------------------------------------------------------------------------
+# 16. AdPulse persona replies, charts.py, and WhatsApp media upload/send
+# ---------------------------------------------------------------------------
+def test_greeting_and_thanks_replies_without_llm(monkeypatch):
+    mock_q2s = MagicMock(side_effect=AssertionError("LLM should not be called for greetings/thanks"))
+    monkeypatch.setattr(bot, "question_to_sql", mock_q2s)
+
+    hello = bot.answer("hello")
+    assert "AdPulse" in hello
+    assert "chart" in hello.lower()
+
+    for phrase in ("thanks", "Thank you!", "bye", "shukriya"):
+        reply = bot.answer(phrase)
+        assert reply == bot.THANKS_TEXT
+
+
+def test_question_to_sql_preserves_optional_chart_hint(monkeypatch):
+    payload = {
+        "sql": "SELECT spend_date, SUM(amount_spent) AS spend FROM daily_spends GROUP BY spend_date ORDER BY spend_date LIMIT 14",
+        "chart": {"type": "line", "x": "spend_date", "y": "spend", "title": "14-Day Spend Trend"},
+    }
+    monkeypatch.setattr(
+        bot.client.models,
+        "generate_content",
+        MagicMock(return_value=_make_resp(json.dumps(payload))),
+    )
+    plan = bot.question_to_sql("Show spend trend for last 14 days")
+    assert plan["sql"] == payload["sql"]
+    assert plan["chart"] == payload["chart"]
+
+
+def test_charts_make_chart_line_bar_donut_and_skip(tmp_path):
+    from PIL import Image
+    import charts
+
+    assert charts.format_indian_number(154665) == "1,54,665"
+    assert charts.make_chart([]) is None
+    assert charts.make_chart([{"total_spend": 21033.86}]) is None
+    assert charts.make_chart([{"name": "A"}, {"name": "B"}]) is None
+    assert charts.make_chart([{"name": "A", "spend": 10}, {"name": "B", "spend": 20}], hint={"type": "none"}) is None
+
+    # Line chart (date + spend)
+    line_rows = [
+        {"spend_date": "2026-11-28", "total_spend": 18200.5},
+        {"spend_date": "2026-11-29", "total_spend": 22100.0},
+        {"spend_date": "2026-11-30", "total_spend": 19500.25},
+    ]
+    line_path = charts.make_chart(line_rows, out_path=str(tmp_path / "line.png"))
+    assert line_path and os.path.exists(line_path)
+    with Image.open(line_path) as im:
+        assert im.size == (1000, 600)
+
+    # Bar chart (rankings)
+    bar_rows = [
+        {"campaign_name": "Search Brand", "conversions": 104},
+        {"campaign_name": "Diwali Bonanza", "conversions": 64},
+        {"campaign_name": "Shopping Feed", "conversions": 63},
+    ]
+    bar_path = charts.make_chart(bar_rows, out_path=str(tmp_path / "bar.png"))
+    assert bar_path and os.path.exists(bar_path)
+    with Image.open(bar_path) as im:
+        assert im.size == (1000, 600)
+
+    # Donut chart (platform share) with invalid hint fallback
+    donut_rows = [
+        {"platform": "Google", "spend": 82096.32},
+        {"platform": "Meta", "spend": 68688.29},
+    ]
+    donut_path = charts.make_chart(
+        donut_rows,
+        hint={"type": "invalid_type", "x": "bad_col", "y": "bad_y"},
+        out_path=str(tmp_path / "donut.png"),
+    )
+    assert donut_path and os.path.exists(donut_path)
+    with Image.open(donut_path) as im:
+        assert im.size == (1000, 600)
+
+
+def test_ask_endpoint_with_chart_flag(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    # Point DB_PATH to real ads.db via absolute path
+    abs_db = os.path.abspath(os.path.join(os.path.dirname(__file__), "ads.db"))
+    monkeypatch.setattr(bot, "DB_PATH", abs_db)
+
+    sql = (
+        "SELECT c.campaign_name, SUM(d.conversions) AS conversions "
+        "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
+        "WHERE d.spend_date = '2026-12-01' GROUP BY c.campaign_id ORDER BY conversions DESC LIMIT 3"
+    )
+    monkeypatch.setattr(
+        bot.client.models,
+        "generate_content",
+        MagicMock(
+            side_effect=[
+                _make_resp(json.dumps({"sql": sql, "chart": {"type": "bar", "x": "campaign_name", "y": "conversions", "title": "Top 3 Campaigns"}})),
+                _make_resp("🏆 *Top 3 Campaigns*\n🥇 Search Brand — *104*"),
+            ]
+        ),
+    )
+
+    client = bot.app.test_client()
+    resp = client.get("/ask?q=Top+3+campaigns+chart&chart=1")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert "Search Brand" in data["reply"]
+    assert data["chart_path"] == os.path.join("out", "chart.png")
+    assert os.path.exists(tmp_path / "out" / "chart.png")
+
+
+def test_whatsapp_media_upload_retry_and_handle_message_sends_text_then_image(monkeypatch):
+    bot._seen.clear()
+    monkeypatch.setattr(bot, "WA_TOKEN", "wa-secret")
+    monkeypatch.setattr(bot, "PHONE_NUMBER_ID", "123456")
+
+    sql = (
+        "SELECT c.platform, ROUND(SUM(d.amount_spent), 2) AS spend "
+        "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
+        "WHERE d.spend_date BETWEEN '2026-11-26' AND '2026-12-02' GROUP BY c.platform"
+    )
+    monkeypatch.setattr(
+        bot.client.models,
+        "generate_content",
+        MagicMock(
+            side_effect=[
+                _make_resp(json.dumps({"sql": sql, "chart": {"type": "donut", "x": "platform", "y": "spend", "title": "Meta vs Google"}})),
+                _make_resp("📊 *Meta vs Google*\nGoogle *₹82,096* vs Meta *₹68,688*"),
+            ]
+        ),
+    )
+
+    calls = []
+
+    def fake_post(url, headers=None, json=None, data=None, files=None, timeout=None):
+        calls.append((url, json, data, files))
+        if url.endswith("/media"):
+            # Fail once with network error, succeed on retry
+            if sum(1 for u, *_ in calls if u.endswith("/media")) == 1:
+                raise bot.requests.ConnectionError("transient network glitch")
+            return SimpleNamespace(status_code=200, text='{"id":"media_999"}', json=lambda: {"id": "media_999"})
+        return SimpleNamespace(status_code=200, text='{"messages":[{"id":"wamid.out"}]}')
+
+    with patch("bot.requests.post", side_effect=fake_post):
+        bot.handle_message({"id": "m-img-1", "from": "91999", "type": "text", "text": {"body": "Compare Meta vs Google spend"}})
+
+    # Order: 1. text message, 2. media upload (failed), 3. media upload (retry ok), 4. image message
+    assert len(calls) == 4
+    assert calls[0][0].endswith("/messages") and calls[0][1]["type"] == "text"
+    assert calls[1][0].endswith("/media")
+    assert calls[2][0].endswith("/media")
+    assert calls[3][0].endswith("/messages") and calls[3][1]["type"] == "image"
+    assert calls[3][1]["image"]["id"] == "media_999"
+
+
+def test_handle_message_chart_upload_failure_keeps_text_reply_and_cleans_temp(monkeypatch):
+    bot._seen.clear()
+    monkeypatch.setattr(bot, "WA_TOKEN", "wa-secret")
+    monkeypatch.setattr(bot, "PHONE_NUMBER_ID", "123456")
+
+    created_paths = []
+    orig_make = bot.make_chart
+
+    def tracked_make(*args, **kwargs):
+        p = orig_make(*args, **kwargs)
+        if p:
+            created_paths.append(p)
+        return p
+
+    monkeypatch.setattr(bot, "make_chart", tracked_make)
+    sql = "SELECT c.platform, ROUND(SUM(d.amount_spent), 2) AS spend FROM daily_spends d JOIN campaigns c ON c.campaign_id=d.campaign_id GROUP BY c.platform"
+    monkeypatch.setattr(
+        bot.client.models,
+        "generate_content",
+        MagicMock(
+            side_effect=[
+                _make_resp(json.dumps({"sql": sql})),
+                _make_resp("📊 *Platform Spend*"),
+            ]
+        ),
+    )
+
+    sent_texts = []
+
+    def fake_post(url, **kwargs):
+        if url.endswith("/media"):
+            raise bot.requests.Timeout("upload timed out")
+        sent_texts.append(kwargs["json"])
+        return SimpleNamespace(status_code=200, text="{}")
+
+    with patch("bot.requests.post", side_effect=fake_post):
+        bot.handle_message({"id": "m-img-fail", "from": "91999", "type": "text", "text": {"body": "Compare platforms chart"}})
+
+    assert len(sent_texts) == 1
+    assert sent_texts[0]["type"] == "text"
+    assert len(created_paths) == 1
+    assert not os.path.exists(created_paths[0])

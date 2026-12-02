@@ -17,6 +17,8 @@ from flask import Flask, jsonify, request
 from google import genai
 from google.genai import types
 
+from charts import make_chart
+
 load_dotenv()
 
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "my_verify_token")
@@ -94,19 +96,25 @@ Today's date is {today} ({weekday}). Use these rules:
 - Aggregate with SUM over daily_spends; never average per-row ratios.
 - Round money to 2 decimals. Always include readable column names (campaign_name, platform, etc), and only select the metrics asked for in the question (do not include amount_spent unless spend/cost/CPC/CPA is requested).
 - daily_spends only has campaign_id; JOIN campaigns ON campaigns.campaign_id = daily_spends.campaign_id whenever using campaign_name or platform.
+- When the user asks for a trend or chart over time, return date-by-date rows (GROUP BY spend_date ORDER BY spend_date).
 - Add LIMIT 50 unless the question asks for a specific top N.
 Respond with ONLY compact JSON, no markdown fences:
-{{"sql": "<query>"}}  if the question can be answered from the data, or
+{{"sql": "<query>"}} or {{"sql": "<query>", "chart": {{"type": "bar|line|donut|none", "x": "<col>", "y": "<col>", "title": "<short title>"}}}}
+if the question can be answered from the data, or
 {{"clarify": "<one short question or message>"}} if the message is not about ad data or is too ambiguous.
 """
 
-ANSWER_SYSTEM = """You write WhatsApp replies for an ads analytics bot. Given the user's question and the SQL result rows,
-write a short, clean, accurate reply. Rules:
-- Use ONLY the exact numbers present in Rows (JSON). Never invent, guess, or copy example numbers.
-- Format money/spend/CPC/CPA values in Indian Rupees (e.g. ₹ with Indian grouping; CPC/CPA with 2 decimals). Keep integer counts (conversions, clicks, impressions) as plain numbers with no ₹ symbol.
-- For lists/rankings use numbered lines like '1. <name> - <exact value from row>'. Max ~10 lines.
-- WhatsApp formatting only: *bold* with single asterisks. No markdown tables or headers.
-- If the rows are empty or all NULL, say no data was found for that request and mention the available DataRange shown in the prompt.
+ANSWER_SYSTEM = """You are *AdPulse*, a friendly, polished, respectful marketing-analytics assistant writing WhatsApp replies.
+Given the user's question and SQL result rows, write a clean, engaging, accurate reply. Rules:
+- Start with a short headline line with ONE fitting emoji (💰 spend, 🏆 ranking, 📊 comparison, 🎯 conversions, 🖱️ CPC/clicks, 📅 date ranges).
+- Show key numbers in *bold* (single asterisks). Format money in ₹ with Indian grouping (e.g. ₹1,54,665); CPC/CPA with 2 decimals. Keep counts (conversions, clicks, impressions) as plain integers without ₹.
+- Use ONLY the exact numbers in Rows (JSON) or simple differences/percentages derived directly from them. Never invent numbers or causes.
+- For rankings use 🥇🥈🥉 (then 4., 5.) with numbers; for comparisons show both sides plus the difference (e.g. "Google is ₹13,408 (19%) ahead").
+- End with ONE short "💡 Insight:" line based strictly on facts in the rows (share of total, gap vs next, best/worst).
+- End with ONE short relevant follow-up suggestion in _italics_ (e.g. _Want to see this as a chart or compare with last week?_).
+- Keep it under ~8 lines, polite tone, no slang, at most 3-4 emojis total. No markdown tables or # headers.
+- Mirror the user's language: English by default; if the user writes in Hinglish, reply in simple, respectful Hinglish.
+- If Rows (JSON) is empty or all NULL, apologise briefly and mention the available DataRange shown in the prompt.
 """
 
 
@@ -237,6 +245,17 @@ SQL_RESPONSE_SCHEMA = types.Schema(
             description="Short clarifying question or message if off-topic or ambiguous.",
             nullable=True,
         ),
+        "chart": types.Schema(
+            type=types.Type.OBJECT,
+            description="Optional chart visualization hint when rows >= 2.",
+            nullable=True,
+            properties={
+                "type": types.Schema(type=types.Type.STRING, nullable=True),
+                "x": types.Schema(type=types.Type.STRING, nullable=True),
+                "y": types.Schema(type=types.Type.STRING, nullable=True),
+                "title": types.Schema(type=types.Type.STRING, nullable=True),
+            },
+        ),
     },
 )
 
@@ -304,7 +323,10 @@ def _parse_sql_json(raw: str, provider: str) -> dict:
     sql = data.get("sql")
     clarify = data.get("clarify")
     if isinstance(sql, str) and sql.strip():
-        return {"sql": sql.strip()}
+        out = {"sql": sql.strip()}
+        if isinstance(data.get("chart"), dict) and data["chart"]:
+            out["chart"] = data["chart"]
+        return out
     if isinstance(clarify, str) and clarify.strip():
         return {"clarify": clarify.strip()}
     raise ValueError(f"{provider} JSON missing both 'sql' and 'clarify'")
@@ -575,16 +597,25 @@ def rows_to_reply(question: str, sql: str, rows: list) -> str:
 
 
 HELP_TEXT = (
-    "Hi! I can answer questions about your ad spend. Try:\n"
+    "👋 Welcome to *AdPulse*, your marketing analytics assistant!\n"
+    "Ask me anything about your ad campaigns, for example:\n"
     "• What is today's total spend?\n"
     "• Which campaign spent the most this week?\n"
     "• Top 3 campaigns by conversions yesterday\n"
     "• Average CPC for Summer Sale\n"
     "• Compare spend between Meta and Google for the last 7 days\n"
-    "• How much did we spend on Search Generic in July?"
+    "• Show spend trend for last 14 days\n"
+    "_Tip: Add 'chart' to any question to get a graph!_"
+)
+THANKS_TEXT = (
+    "😊 You're most welcome! Feel free to message anytime you need campaign insights or charts. "
+    "_Have a great day ahead!_"
 )
 FALLBACK = "I didn't understand that. Could you rephrase? Type *help* to see example questions."
 BUSY_FALLBACK = "The AI service is busy right now. Please try again in a few seconds."
+GREETING_WORDS = {"hi", "hello", "hey", "help", "menu", "start", "namaste", "hii"}
+THANKS_WORDS = {"thanks", "thank you", "thx", "ty", "ok thanks", "ok thank you", "shukriya", "dhanyawad", "bye", "goodbye", "see you"}
+CHART_WORDS = re.compile(r"\b(chart|graph|plot|visual|trend)\b", re.I)
 
 
 _sync_lock = threading.Lock()
@@ -631,22 +662,61 @@ def _maybe_refresh_meta_ads():
 def _help_text() -> str:
     if USE_META_ADS:
         return (
-            "Hi! I can answer questions about your live Meta Ads spend. Try:\n"
+            "👋 Welcome to *AdPulse*, your live Meta Ads analytics assistant!\n"
+            "Ask me anything about your campaigns, for example:\n"
             "• What is today's total spend?\n"
             "• Which campaign spent the most this week?\n"
-            "• Top 3 campaigns by conversions in the last 7 days\n"
-            "• Total spend in November\n"
-            "• Average CPC across active campaigns"
+            "• Top 5 campaigns by conversions in the last 7 days\n"
+            "• Show spend trend for last 14 days\n"
+            "• Average CPC across active campaigns\n"
+            "_Tip: Add 'chart' to any question to get a graph!_"
         )
     return HELP_TEXT
 
 
-def answer(question: str) -> str:
+def _chart_footer(lo: str, hi: str) -> str:
+    if not USE_META_ADS and DB_PATH == "ads.db":
+        return "AdPulse • data: Jun–Dec 2026"
+    return f"AdPulse • data: {lo} to {hi}"
+
+
+def _build_chart_if_needed(
+    question: str,
+    rows: list,
+    hint: dict | None,
+    save_chart_to: str | None = None,
+) -> str | None:
+    if len(rows) < 2:
+        return None
+    forced = bool(CHART_WORDS.search(question))
+    eff_hint = dict(hint) if isinstance(hint, dict) else {}
+    if not forced and str(eff_hint.get("type", "")).lower() == "none":
+        return None
+    if forced and str(eff_hint.get("type", "")).lower() == "none":
+        eff_hint.pop("type", None)
+    lo, hi = _db_date_range()
+    return make_chart(
+        rows,
+        hint=eff_hint or None,
+        subtitle=f"Data range: {lo} to {hi}",
+        footer=_chart_footer(lo, hi),
+        out_path=save_chart_to,
+    )
+
+
+def answer_with_chart(
+    question: str,
+    save_chart_to: str | None = None,
+    generate_chart: bool = True,
+) -> tuple[str, str | None]:
     q = question.strip()
     if not q:
-        return FALLBACK
-    if q.lower() in {"hi", "hello", "hey", "help", "menu", "start"}:
-        return _help_text()
+        return FALLBACK, None
+    norm = re.sub(r"[!.,?]+$", "", q.lower()).strip()
+    if norm in GREETING_WORDS:
+        return _help_text(), None
+    if norm in THANKS_WORDS:
+        return THANKS_TEXT, None
     try:
         _maybe_refresh_meta_ads()
     except Exception as e:
@@ -655,30 +725,98 @@ def answer(question: str) -> str:
         plan = question_to_sql(q)
     except LLMUnavailableError as e:
         app.logger.error("NL->SQL unavailable (%s): %s", type(e).__name__, _sanitize_text(str(e)))
-        return BUSY_FALLBACK
+        return BUSY_FALLBACK, None
     except Exception as e:  # LLM parse/schema failure
         app.logger.error("NL->SQL failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
-        return FALLBACK
+        return FALLBACK, None
     if "clarify" in plan and "sql" not in plan:
-        return plan["clarify"] or FALLBACK
+        return plan["clarify"] or FALLBACK, None
     sql = plan.get("sql", "")
     try:
         rows = run_sql(sql)
     except Exception as e:
         app.logger.error("SQL failed: %s | %s", e, sql)
-        return FALLBACK
+        return FALLBACK, None
     app.logger.info("Q=%r SQL=%s ROWS=%d", q, sql, len(rows))
     try:
-        return rows_to_reply(q, sql, rows)
+        reply = rows_to_reply(q, sql, rows)
     except LLMUnavailableError as e:
         app.logger.error("answer step unavailable (%s): %s", type(e).__name__, _sanitize_text(str(e)))
-        return BUSY_FALLBACK
+        return BUSY_FALLBACK, None
     except Exception as e:
         app.logger.error("answer step failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
-        return "I got the data but couldn't format it. Please try again."
+        return "I got the data but couldn't format it. Please try again.", None
+
+    chart_path = None
+    if generate_chart:
+        try:
+            chart_path = _build_chart_if_needed(q, rows, plan.get("chart"), save_chart_to=save_chart_to)
+        except Exception as e:
+            app.logger.warning("Chart generation failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
+            chart_path = None
+    return reply, chart_path
+
+
+def answer(question: str) -> str:
+    reply, _ = answer_with_chart(question, generate_chart=False)
+    return reply
 
 
 # ---------- WhatsApp Cloud API ----------
+def upload_whatsapp_media(path: str) -> str:
+    url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/media"
+    headers = {"Authorization": f"Bearer {WA_TOKEN}"}
+    last_err = None
+    for attempt in range(2):
+        try:
+            with open(path, "rb") as fh:
+                r = requests.post(
+                    url,
+                    headers=headers,
+                    data={"messaging_product": "whatsapp", "type": "image/png"},
+                    files={"file": ("chart.png", fh, "image/png")},
+                    timeout=30,
+                )
+            if r.status_code >= 300:
+                raise RuntimeError(f"Media upload failed {r.status_code}: {_sanitize_text(r.text)}")
+            media_id = r.json().get("id")
+            if not media_id:
+                raise RuntimeError("Media upload response missing id")
+            return media_id
+        except requests.RequestException as e:
+            last_err = e
+            if attempt == 0:
+                app.logger.warning("Media upload network error, retrying once: %s", _sanitize_text(str(e)))
+                continue
+            raise
+    raise last_err
+
+
+def send_whatsapp_image(to: str, media_id: str, caption: str = ""):
+    url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages"
+    payload = {
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "image",
+        "image": {"id": media_id},
+    }
+    if caption:
+        payload["image"]["caption"] = caption[:1024]
+    try:
+        r = requests.post(
+            url,
+            headers={"Authorization": f"Bearer {WA_TOKEN}"},
+            json=payload,
+            timeout=20,
+        )
+    except Exception as e:
+        app.logger.error("Image send exception (%s): %s", type(e).__name__, _sanitize_text(str(e)))
+        return None
+    if r.status_code >= 300:
+        app.logger.error("Image send failed %s: %s", r.status_code, _sanitize_text(r.text))
+    return r
+
+
 def send_whatsapp(to: str, body: str):
     url = f"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages"
     try:
@@ -705,6 +843,7 @@ _seen = set()  # dedupe: Meta retries webhooks
 
 
 def handle_message(msg: dict):
+    chart_path = None
     try:
         mid = msg.get("id")
         if mid in _seen:
@@ -715,10 +854,22 @@ def handle_message(msg: dict):
             send_whatsapp(sender, "Please send your question as text. Type *help* for examples.")
             return
         text = msg["text"]["body"]
-        reply = answer(text)
+        reply, chart_path = answer_with_chart(text, generate_chart=True)
         send_whatsapp(sender, reply)
+        if chart_path:
+            try:
+                media_id = upload_whatsapp_media(chart_path)
+                send_whatsapp_image(sender, media_id, caption="📊 AdPulse Chart")
+            except Exception as e:
+                app.logger.warning("Chart upload/send failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
     except Exception as e:
         app.logger.error("handle_message failed (%s): %s", type(e).__name__, _sanitize_text(str(e)))
+    finally:
+        if chart_path and os.path.exists(chart_path):
+            try:
+                os.remove(chart_path)
+            except OSError:
+                pass
 
 
 @app.get("/webhook")
@@ -747,8 +898,17 @@ def webhook():
 
 @app.get("/ask")
 def ask():
-    """Local testing without WhatsApp: GET /ask?q=..."""
-    return jsonify(reply=answer(request.args.get("q", "")))
+    """Local testing without WhatsApp: GET /ask?q=... (&chart=1 to save ./out/chart.png)."""
+    q = request.args.get("q", "")
+    want_chart = request.args.get("chart", "").lower() in {"1", "true", "yes"}
+    if want_chart:
+        reply, chart_path = answer_with_chart(
+            q,
+            save_chart_to=os.path.join("out", "chart.png"),
+            generate_chart=True,
+        )
+        return jsonify(reply=reply, chart_path=chart_path)
+    return jsonify(reply=answer(q))
 
 
 @app.route("/sync", methods=["GET", "POST"])

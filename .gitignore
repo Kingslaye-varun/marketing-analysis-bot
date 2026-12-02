@@ -9,3 +9,4 @@ node_modules/
 .wwebjs_cache/
 meta_ads.db
 *.db.tmp
+out/
