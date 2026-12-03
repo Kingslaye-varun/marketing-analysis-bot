@@ -1,4 +1,5 @@
 .env
+atlas-credentials.env
 __pycache__/
 *.pyc
 .venv/

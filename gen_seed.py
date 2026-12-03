@@ -1,5 +1,5 @@
-"""Generates seed.sql with deterministic sample data.
-Data runs from 2026-06-01 through today (so 'July', 'this week', 'yesterday' all work).
+"""Generates seed.sql with deterministic Meta-realistic + Google Ads sample data.
+Data runs from 2026-06-01 through 2026-12-03 (so 'today', 'yesterday', 'this week', 'July' all work).
 Usage: python gen_seed.py   -> writes seed.sql
 """
 import random
@@ -7,42 +7,45 @@ from datetime import date, timedelta
 
 random.seed(42)
 START = date(2026, 6, 1)
-END = date(2026, 12, 2)
+END = date(2026, 12, 3)
 
-# id, name, platform, status, objective, base daily spend (INR), CTR, conv rate, CPM-ish
+# id, name, platform, status, objective, base daily spend (INR), CTR, conv rate
 CAMPAIGNS = [
-    (1, "Summer Sale",        "Meta",   "active", "Conversions", 4200, 0.022, 0.050),
-    (2, "Diwali Bonanza",     "Meta",   "active", "Conversions", 5200, 0.026, 0.060),
-    (3, "Retargeting Meta",   "Meta",   "active", "Conversions", 1800, 0.045, 0.090),
-    (4, "Brand Awareness",    "Meta",   "paused", "Reach",       2500, 0.010, 0.010),
-    (5, "Search Brand",       "Google", "active", "Conversions", 3000, 0.080, 0.110),
-    (6, "Search Generic",     "Google", "active", "Conversions", 4800, 0.035, 0.045),
-    (7, "Shopping Feed",      "Google", "active", "Sales",       3600, 0.030, 0.070),
-    (8, "YouTube Reach",      "Google", "ended",  "Reach",       2200, 0.008, 0.008),
+    (1,  "AT TF",                            "Meta",   "active", "OUTCOME_SALES",     480,  0.017, 0.015),
+    (2,  "AT TF Final",                      "Meta",   "active", "OUTCOME_SALES",     560,  0.021, 0.022),
+    (3,  "Uttar Pradesh Camp 1 IG 3D ABO",   "Meta",   "active", "OUTCOME_SALES",     440,  0.019, 0.018),
+    (4,  "Delhi Main Camp 11 IG 10 ABO",     "Meta",   "active", "OUTCOME_SALES",     390,  0.018, 0.016),
+    (5,  "Summer Sale",                      "Meta",   "active", "OUTCOME_SALES",     1800, 0.024, 0.048),
+    (6,  "Diwali Bonanza",                   "Meta",   "active", "OUTCOME_SALES",     2400, 0.028, 0.058),
+    (7,  "Retargeting Meta",                 "Meta",   "active", "OUTCOME_SALES",     950,  0.045, 0.088),
+    (8,  "Brand Awareness",                  "Meta",   "paused", "OUTCOME_AWARENESS", 1100, 0.010, 0.010),
+    (9,  "Search Brand",                     "Google", "active", "Conversions",       2100, 0.080, 0.110),
+    (10, "Search Generic",                   "Google", "active", "Conversions",       3200, 0.035, 0.045),
+    (11, "Shopping Feed",                    "Google", "active", "Sales",             2500, 0.030, 0.070),
+    (12, "YouTube Reach",                    "Google", "ended",  "Reach",             1400, 0.008, 0.008),
 ]
-# campaign 4 paused since 2026-11-15, campaign 8 ended 2026-09-30
-STOP = {4: date(2026, 11, 15), 8: date(2026, 9, 30)}
+# Campaign 8 paused since 2026-11-15, campaign 12 ended 2026-09-30
+STOP = {8: date(2026, 11, 15), 12: date(2026, 9, 30)}
 
 AD_SETS = [
-    (1, 1, "Summer - Women 18-34 India", "Women 18-34, metro cities, fashion interest", 2000),
-    (2, 1, "Summer - Lookalike 1%",      "1% lookalike of purchasers",                  2200),
-    (3, 2, "Diwali - All India 25-45",   "Age 25-45, India, festive shoppers",          3000),
-    (4, 2, "Diwali - Gifting",           "Gifting & home decor interest",               2200),
-    (5, 3, "Retarget - Cart Abandoners", "Cart abandoners last 14 days",                1800),
-    (6, 4, "Awareness - Broad",          "Age 18-45, India, broad",                     2500),
-    (7, 5, "Brand Keywords",             "Exact match brand terms",                     3000),
-    (8, 6, "Generic - Apparel",          "Broad/phrase match apparel keywords",         2800),
-    (9, 6, "Generic - Festive",          "Festive wear keywords",                       2000),
-    (10, 7, "Shopping - All Products",   "Merchant Center feed, all products",          3600),
-    (11, 8, "YouTube - In-stream",       "In-market apparel audiences",                 2200),
+    (1,  1,  "AT TF - Broad India 25-45",       "Age 25-45, India, Meta Advantage+ audience",       480),
+    (2,  2,  "AT TF Final - Lookalike 2%",      "2% lookalike of website purchasers",               560),
+    (3,  3,  "UP IG 3D - Tier 1 & 2 Cities",    "Instagram Reels/Feed, Uttar Pradesh 21-44",        440),
+    (4,  4,  "Delhi Main IG - Metro Shoppers",  "Delhi NCR, Instagram engaged shoppers",            390),
+    (5,  5,  "Summer - Women 18-34 India",      "Women 18-34, metro cities, fashion interest",      900),
+    (6,  5,  "Summer - Lookalike 1%",           "1% lookalike of purchasers",                       900),
+    (7,  6,  "Diwali - All India 25-45",        "Age 25-45, India, festive shoppers",               1400),
+    (8,  6,  "Diwali - Gifting",                "Gifting & home decor interest",                    1000),
+    (9,  7,  "Retarget - Cart Abandoners",      "Cart abandoners & ATC last 14 days",               950),
+    (10, 8,  "Awareness - Broad Reach",         "Age 18-45, India, broad reach",                    1100),
+    (11, 9,  "Brand Keywords",                  "Exact match brand terms",                          2100),
+    (12, 10, "Generic - Apparel",               "Broad/phrase match apparel keywords",              1800),
+    (13, 10, "Generic - Festive",               "Festive wear keywords",                            1400),
+    (14, 11, "Shopping - All Products",         "Merchant Center feed, all products",               2500),
+    (15, 12, "YouTube - In-stream",             "In-market apparel audiences",                      1400),
 ]
 
-lines = []
-with open("schema.sql") as f:
-    pass  # schema is loaded separately; seed only has data
-
-lines.append("-- Seed data (generated by gen_seed.py)")
-lines.append("BEGIN TRANSACTION;")
+lines = ["-- Seed data (generated by gen_seed.py)", "BEGIN TRANSACTION;"]
 for c in CAMPAIGNS:
     lines.append(
         "INSERT INTO campaigns VALUES (%d,'%s','%s','%s','%s');" % (c[0], c[1], c[2], c[3], c[4])
@@ -56,21 +59,21 @@ row_id = 1
 d = START
 while d <= END:
     weekend = d.weekday() >= 5
-    # Diwali window boost (mid-Oct to mid-Nov), end-of-season dip etc.
     for (cid, name, plat, status, obj, base, ctr, cr) in CAMPAIGNS:
         if cid in STOP and d > STOP[cid]:
             continue
         mult = random.uniform(0.8, 1.2)
         if weekend:
             mult *= 1.1
-        if cid == 2 and date(2026, 10, 10) <= d <= date(2026, 11, 15):
+        # Festive Diwali boost (mid-Oct to mid-Nov)
+        if cid == 6 and date(2026, 10, 10) <= d <= date(2026, 11, 15):
             mult *= 1.6
-        if cid == 2 and d < date(2026, 10, 1):
-            mult *= 0.15
-        if cid == 1 and d > date(2026, 10, 15):
-            mult *= 0.5
+        if cid == 6 and d < date(2026, 10, 1):
+            mult *= 0.20
+        if cid == 5 and d > date(2026, 10, 15):
+            mult *= 0.55
         spend = round(base * mult, 2)
-        cpm = random.uniform(90, 160) if plat == "Meta" else random.uniform(120, 220)
+        cpm = random.uniform(95, 165) if plat == "Meta" else random.uniform(120, 215)
         impressions = int(spend / cpm * 1000)
         clicks = int(impressions * ctr * random.uniform(0.85, 1.15))
         conversions = int(clicks * cr * random.uniform(0.8, 1.2))
@@ -82,6 +85,6 @@ while d <= END:
     d += timedelta(days=1)
 
 lines.append("COMMIT;")
-with open("seed.sql", "w") as f:
+with open("seed.sql", "w", encoding="utf-8") as f:
     f.write("\n".join(lines) + "\n")
 print("seed.sql written with", row_id - 1, "daily_spends rows,", START, "->", END)

@@ -8,7 +8,7 @@ from datetime import date, timedelta
 
 DB_PATH = "ads.db"
 START_DATE = date(2026, 6, 1)
-END_DATE = date(2026, 12, 2)
+END_DATE = date(2026, 12, 3)
 STOP_DATES = {
     "Brand Awareness": "2026-11-15",  # paused
     "YouTube Reach": "2026-09-30",    # ended
@@ -37,7 +37,7 @@ def main() -> int:
     try:
         # 1. Every campaign has data & status stop-dates make sense
         campaigns = con.execute("SELECT * FROM campaigns ORDER BY campaign_id").fetchall()
-        check("Campaign count == 8", len(campaigns) == 8, f"found {len(campaigns)}")
+        check("Campaign count == 12", len(campaigns) == 12, f"found {len(campaigns)}")
 
         no_data = [
             c["campaign_name"]
@@ -74,7 +74,7 @@ def main() -> int:
         ).fetchall()
         check("No duplicate (spend_date, campaign_id)", len(dups) == 0, f"dups: {len(dups)}")
 
-        # 3. No missing dates for active campaigns between 2026-06-01 and 2026-12-02
+        # 3. No missing dates for active campaigns between 2026-06-01 and 2026-12-03
         all_days = expected_dates(START_DATE, END_DATE)
         missing_active = []
         for c in campaigns:
@@ -92,7 +92,7 @@ def main() -> int:
             if diff:
                 missing_active.append((c["campaign_name"], len(diff), diff[:3]))
         check(
-            "No missing dates for active campaigns (2026-06-01..2026-12-02)",
+            "No missing dates for active campaigns (2026-06-01..2026-12-03)",
             len(missing_active) == 0,
             f"missing: {missing_active}",
         )
@@ -158,26 +158,26 @@ def main() -> int:
         check("At least 30 consecutive days", max_streak >= 30, f"max_streak={max_streak}")
         check("July 2026 data exists", july_rows > 0, f"july_rows={july_rows}")
 
-        # 9. Spot-check README numbers
+        # 9. Spot-check README numbers (as of 2026-12-03)
         r_today = con.execute(
             "SELECT ROUND(SUM(amount_spent), 2) AS spend, COUNT(DISTINCT campaign_id) AS n "
-            "FROM daily_spends WHERE spend_date = '2026-12-02'"
+            "FROM daily_spends WHERE spend_date = '2026-12-03'"
         ).fetchone()
         check(
-            "README spot-check: 2026-12-02 total ₹21,033.86 over 6 campaigns",
-            r_today["spend"] == 21033.86 and r_today["n"] == 6,
+            "README spot-check: 2026-12-03 total ₹14,245.89 over 10 campaigns",
+            r_today["spend"] == 14245.89 and r_today["n"] == 10,
             f"got spend={r_today['spend']}, campaigns={r_today['n']}",
         )
 
         r_week = con.execute(
             "SELECT c.campaign_name, ROUND(SUM(d.amount_spent), 2) AS spend "
             "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
-            "WHERE d.spend_date BETWEEN '2026-11-30' AND '2026-12-02' "
+            "WHERE d.spend_date BETWEEN '2026-11-30' AND '2026-12-03' "
             "GROUP BY c.campaign_id ORDER BY spend DESC LIMIT 1"
         ).fetchone()
         check(
-            "README spot-check: week top spender Diwali Bonanza ₹17,103.07",
-            r_week["campaign_name"] == "Diwali Bonanza" and r_week["spend"] == 17103.07,
+            "README spot-check: week top spender Search Generic ₹12,733.74",
+            r_week["campaign_name"] == "Search Generic" and r_week["spend"] == 12733.74,
             f"got {r_week['campaign_name']} {r_week['spend']}",
         )
 
@@ -186,13 +186,13 @@ def main() -> int:
             for r in con.execute(
                 "SELECT c.campaign_name, SUM(d.conversions) AS conv "
                 "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
-                "WHERE d.spend_date = '2026-12-01' "
+                "WHERE d.spend_date = '2026-12-02' "
                 "GROUP BY c.campaign_id ORDER BY conv DESC LIMIT 3"
             ).fetchall()
         ]
-        expected_yday = [("Search Brand", 104), ("Diwali Bonanza", 64), ("Shopping Feed", 63)]
+        expected_yday = [("Search Brand", 94), ("Shopping Feed", 28), ("Diwali Bonanza", 25)]
         check(
-            "README spot-check: 2026-12-01 top-3 conversions",
+            "README spot-check: 2026-12-02 top-3 conversions",
             r_yday == expected_yday,
             f"got {r_yday}",
         )
@@ -200,23 +200,23 @@ def main() -> int:
         r_cpc = con.execute(
             "SELECT ROUND(SUM(d.amount_spent) * 1.0 / NULLIF(SUM(d.clicks), 0), 2) AS cpc "
             "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
-            "WHERE lower(c.campaign_name) LIKE '%summer sale%'"
+            "WHERE lower(c.campaign_name) = 'summer sale'"
         ).fetchone()
         check(
-            "README spot-check: Summer Sale avg CPC ₹5.51",
-            r_cpc["cpc"] == 5.51,
+            "README spot-check: Summer Sale avg CPC ₹5.27",
+            r_cpc["cpc"] == 5.27,
             f"got {r_cpc['cpc']}",
         )
 
         r_july = con.execute(
             "SELECT ROUND(SUM(d.amount_spent), 2) AS spend "
             "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
-            "WHERE lower(c.campaign_name) LIKE '%search generic%' "
+            "WHERE lower(c.campaign_name) = 'search generic' "
             "AND d.spend_date BETWEEN '2026-07-01' AND '2026-07-31'"
         ).fetchone()
         check(
-            "README spot-check: Search Generic July ₹154,665.07",
-            r_july["spend"] == 154665.07,
+            "README spot-check: Search Generic July ₹103,037.75",
+            r_july["spend"] == 103037.75,
             f"got {r_july['spend']}",
         )
 
@@ -225,13 +225,13 @@ def main() -> int:
             for r in con.execute(
                 "SELECT c.platform, ROUND(SUM(d.amount_spent), 2) AS spend "
                 "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
-                "WHERE d.spend_date BETWEEN '2026-11-26' AND '2026-12-02' "
+                "WHERE d.spend_date BETWEEN '2026-11-27' AND '2026-12-03' "
                 "GROUP BY c.platform"
             ).fetchall()
         }
         check(
-            "README spot-check: last 7 days Google ₹82,096.32, Meta ₹68,688.29",
-            r_plat.get("Google") == 82096.32 and r_plat.get("Meta") == 68688.29,
+            "README spot-check: last 7 days Google ₹56,697.53, Meta ₹44,024.74",
+            r_plat.get("Google") == 56697.53 and r_plat.get("Meta") == 44024.74,
             f"got {r_plat}",
         )
     finally:

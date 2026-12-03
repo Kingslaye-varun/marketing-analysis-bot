@@ -13,7 +13,57 @@ const qrcode = require("qrcode-terminal");
 const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
 
 const BOT_ASK_URL = process.env.BOT_ASK_URL || "http://127.0.0.1:5000/ask";
+
+function loadDotEnv() {
+  try {
+    if (!fs.existsSync(".env")) return;
+    for (const line of fs.readFileSync(".env", "utf8").split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s || s.startsWith("#") || !s.includes("=")) continue;
+      const idx = s.indexOf("=");
+      const k = s.slice(0, idx).trim();
+      const v = s.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+      if (k && !(k in process.env)) {
+        process.env[k] = v;
+      }
+    }
+  } catch (_) {}
+}
+loadDotEnv();
+
 const SELF_ONLY = (process.env.WA_SELF_ONLY || "").toLowerCase() === "true";
+const RAW_ALLOWED = (process.env.WA_ALLOWED_NUMBERS || "").trim();
+const ALLOW_ALL = RAW_ALLOWED === "*";
+const ALLOWED_DIGITS = RAW_ALLOWED.split(",")
+  .map((s) => s.replace(/\D/g, ""))
+  .filter(Boolean);
+
+function matchesAllowed(digits) {
+  if (ALLOW_ALL) return true;
+  if (!digits) return false;
+  return ALLOWED_DIGITS.some(
+    (a) => digits === a || (digits.length >= 10 && a.length >= 10 && digits.slice(-10) === a.slice(-10))
+  );
+}
+
+let acceptingMessages = false;
+
+async function resolvePhoneDigits(jid) {
+  if (!jid) return "";
+  if (jid.endsWith("@c.us")) {
+    return jid.split("@")[0].replace(/\D/g, "");
+  }
+  try {
+    const res = await client.getContactLidAndPhone([jid]);
+    const pn = res && res[0] && res[0].pn ? String(res[0].pn) : "";
+    if (pn) return pn.split("@")[0].replace(/\D/g, "");
+  } catch (_) {}
+  try {
+    const contact = await client.getContactById(jid);
+    if (contact && contact.number) return String(contact.number).replace(/\D/g, "");
+  } catch (_) {}
+  return String(jid).split("@")[0].replace(/\D/g, "");
+}
 
 function findBrowser() {
   const candidates = [
@@ -46,10 +96,13 @@ function rememberBotReply(text) {
   }
 }
 
-async function askBot(question) {
+async function askBot(question, sessionId) {
   const url = new URL(BOT_ASK_URL);
   url.searchParams.set("q", question);
   url.searchParams.set("chart", "1");
+  if (sessionId) {
+    url.searchParams.set("session", sessionId);
+  }
   const res = await fetch(url, { signal: AbortSignal.timeout(90_000) });
   if (!res.ok) {
     throw new Error(`Flask /ask returned HTTP ${res.status}`);
@@ -82,7 +135,17 @@ client.on("auth_failure", (msg) => {
 client.on("ready", () => {
   const me = client.info && client.info.wid ? client.info.wid.user : "unknown";
   console.log(`WhatsApp Web bot ready! Linked number: +${me}`);
-  console.log(`Forwarding messages to ${BOT_ASK_URL} (SELF_ONLY=${SELF_ONLY})`);
+  const modeLabel = SELF_ONLY
+    ? "Self-chat ONLY"
+    : ALLOW_ALL
+      ? "All private DMs"
+      : `Allowlist ONLY (+${ALLOWED_DIGITS.join(", +")})`;
+  console.log(`Forwarding messages to ${BOT_ASK_URL} | Mode: ${modeLabel} (other chats ignored)`);
+  // Short warmup window skips cached messages replayed right at startup
+  setTimeout(() => {
+    acceptingMessages = true;
+    console.log("Listening for live WhatsApp messages...");
+  }, 3000);
 });
 
 client.on("message_create", async (msg) => {
@@ -93,6 +156,10 @@ client.on("message_create", async (msg) => {
     if (seenIds.size > 2000) {
       const first = seenIds.values().next().value;
       seenIds.delete(first);
+    }
+
+    if (!acceptingMessages) {
+      return;
     }
 
     // Ignore status broadcasts and group chats
@@ -107,7 +174,13 @@ client.on("message_create", async (msg) => {
     }
 
     const myWid = client.info && client.info.wid ? client.info.wid._serialized : "";
-    const isSelfChat = Boolean(myWid && msg.from === myWid && msg.to === myWid);
+    const myDigits = client.info && client.info.wid ? String(client.info.wid.user || "").replace(/\D/g, "") : "";
+    const toDigits = msg.fromMe ? await resolvePhoneDigits(msg.to) : "";
+    const isSelfChat = Boolean(
+      (myWid && msg.from === myWid && msg.to === myWid) ||
+      (msg.from && msg.to && msg.from === msg.to) ||
+      (myDigits && toDigits && toDigits === myDigits)
+    );
 
     if (msg.fromMe) {
       // Only process self-chat ("Message Yourself"); never auto-reply to outgoing DMs to others
@@ -118,6 +191,11 @@ client.on("message_create", async (msg) => {
     }
 
     const target = msg.fromMe ? msg.to : msg.from;
+    const senderDigits = msg.fromMe ? (toDigits || myDigits) : await resolvePhoneDigits(target);
+    if (!matchesAllowed(senderDigits)) {
+      console.log(`[WA ignored] unauthorized sender=${target} digits=${senderDigits}`);
+      return;
+    }
 
     if (msg.type !== "chat") {
       await sendReply(target, "Please send your question as text. Type *help* for examples.");
@@ -131,7 +209,7 @@ client.on("message_create", async (msg) => {
     let reply;
     let chartPath = null;
     try {
-      const result = await askBot(text);
+      const result = await askBot(text, target);
       reply = result.reply;
       chartPath = result.chartPath;
     } catch (err) {
@@ -144,7 +222,7 @@ client.on("message_create", async (msg) => {
 
     if (chartPath && fs.existsSync(chartPath)) {
       try {
-        const caption = "📊 AdPulse Chart";
+        const caption = "📊 Marketing Analysis Bot Chart";
         rememberBotReply(caption);
         const media = MessageMedia.fromFilePath(path.resolve(chartPath));
         await client.sendMessage(target, media, { caption });

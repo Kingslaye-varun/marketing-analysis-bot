@@ -16,6 +16,8 @@ import requests
 from dotenv import load_dotenv
 
 load_dotenv()
+if os.path.exists("atlas-credentials.env"):
+    load_dotenv("atlas-credentials.env")
 
 CONVERSION_PRIORITY = (
     "purchase",
@@ -195,13 +197,43 @@ def sync_meta_ads(
         con.close()
 
     os.replace(tmp_db, target_db)
+    mongo_synced = _mirror_sqlite_to_mongo(target_db)
     return {
         "db_path": target_db,
         "ad_account": act,
         "campaigns": len(known_cids),
         "ad_sets": len(adsets_raw),
         "daily_spends": spend_rows,
+        "mongodb_synced": mongo_synced,
     }
+
+
+def _mirror_sqlite_to_mongo(sqlite_path: str) -> bool:
+    """Mirror synced SQLite tables to MongoDB Atlas when MONGODB_URI is configured."""
+    mongo_uri = os.environ.get("MONGODB_URI", "").strip()
+    if not mongo_uri:
+        return False
+    mongo_db_name = os.environ.get("MONGODB_DB", "marketing_analysis_bot").strip() or "marketing_analysis_bot"
+    con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        import certifi
+        from pymongo import MongoClient
+
+        client = MongoClient(mongo_uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000)
+        mdb = client[mongo_db_name]
+        for table in ("campaigns", "ad_sets", "daily_spends"):
+            rows = [dict(r) for r in con.execute(f"SELECT * FROM {table}").fetchall()]
+            col = mdb[table]
+            col.delete_many({})
+            if rows:
+                col.insert_many(rows)
+        return True
+    except Exception as exc:
+        print(f"MongoDB mirror skipped/failed: {exc}", file=sys.stderr)
+        return False
+    finally:
+        con.close()
 
 
 if __name__ == "__main__":

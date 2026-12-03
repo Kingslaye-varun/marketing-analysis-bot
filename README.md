@@ -54,11 +54,12 @@ macOS / Linux:
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python init_db.py
-python check_db.py
+python gen_seed.py     # optional: regenerates deterministic seed.sql (2026-06-01 -> 2026-12-03)
+python init_db.py      # builds ads.db and mirrors to MongoDB Atlas if configured
+python check_db.py     # verifies integrity and README spot-check totals
 ```
 
-- `gen_seed.py` uses `random.seed(42)` and a fixed end date (`2026-12-02`) so `seed.sql` and all documented figures remain deterministic. Re-run `python gen_seed.py` followed by `python init_db.py` only if you want to regenerate `seed.sql`.
+- `gen_seed.py` uses `random.seed(42)` and a fixed end date (`2026-12-03`) so `seed.sql` and all documented figures remain deterministic. Re-run `python gen_seed.py` followed by `python init_db.py` only if you want to regenerate `seed.sql`.
 
 ## 2. LLM Providers & Environment Configuration
 
@@ -96,7 +97,9 @@ By default, `LLM_PROVIDER_ORDER=gemini,groq,ollama`. For every LLM step (`questi
 | `META_AD_ACCOUNT_ID` | No | *(unset)* | Meta Ad Account ID for live Marketing API sync into `meta_ads.db` |
 | `META_ACCESS_TOKEN` | No | *(unset)* | Meta Marketing API access token (`ads_read`) |
 | `META_SYNC_TTL` | No | `900` | Seconds between automatic Meta Ads refreshes |
-| `TODAY_OVERRIDE` | No | *(unset)* | Optional `YYYY-MM-DD` pin for "today" (e.g. `2026-12-02`) |
+| `MONGODB_URI` | No | *(unset)* | MongoDB Atlas URI for persistent per-chat context & logs (auto-loaded from `atlas-credentials.env` if present) |
+| `MONGODB_DB` | No | `marketing_analysis_bot` | MongoDB database name |
+| `TODAY_OVERRIDE` | No | *(unset)* | Optional `YYYY-MM-DD` pin for "today" (e.g. `2026-12-03`) |
 | `PORT` | No | `5000` | Flask HTTP port |
 
 ## 3. Meta WhatsApp Cloud API Setup
@@ -145,7 +148,7 @@ python bot.py
 $env:PUPPETEER_SKIP_DOWNLOAD='true'; npm install
 node wa_web_bot.js
 ```
-Scan the terminal QR code in WhatsApp (**Linked Devices → Link a device**). You can test by messaging yourself (**Message Yourself**) or receiving private DMs (groups and status updates are ignored). Set `WA_SELF_ONLY=true` to respond only in your self-chat.
+Scan the terminal QR code in WhatsApp (**Linked Devices → Link a device**). By default (`WA_ALLOWED_NUMBERS` in `.env`), the bridge ignores old synced messages on startup, ignores groups/status updates, and **only replies to your allowlisted number(s)**. Add comma-separated numbers to `WA_ALLOWED_NUMBERS` (or set `WA_SELF_ONLY=true` for self-chat only).
 
 Run database audit and automated tests:
 ```powershell
@@ -153,8 +156,8 @@ python check_db.py
 pytest -v
 ```
 
-## 5. Replies and Charts (AdPulse)
-The bot uses the **AdPulse** persona for engaging, WhatsApp-friendly replies and automatic visual charts:
+## 5. Replies and Charts (Marketing Analysis Bot)
+The bot uses the **Marketing Analysis Bot** persona for engaging, WhatsApp-friendly replies and automatic visual charts:
 - **Structured replies**: opens with a topic emoji headline (`💰`, `🏆`, `📊`, `🎯`, `🖱️`), highlights key INR metrics in `*bold*` (`₹1,54,665`), uses `🥇🥈🥉` for rankings, includes a data-backed `💡 Insight:` line, and closes with an _italic_ follow-up suggestion.
 - **Automatic charts (`charts.py`)**: renders clean `1000×600` PNG graphs (headless `matplotlib` `Agg` backend) for rankings, comparisons, and time-series trends (`>= 2` rows), or whenever your message includes `chart`, `graph`, `plot`, `visual`, or `trend`. Single-metric answers stay text-only.
 - **Delivery order**: sends the text answer first, then uploads (`POST /{PHONE_NUMBER_ID}/media`) and sends the PNG (`type: image`). Chart failures never block the text reply.
@@ -171,36 +174,36 @@ _Want to see a spend vs conversions chart for these campaigns?_
 *(Screenshots of live WhatsApp replies and charts will be placed in `/screenshots`.)*
 
 ## 6. Example Queries & Expected Outputs
-Values below are verified against `ads.db` with `TODAY_OVERRIDE=2026-12-02` (exact LLM wording may vary slightly):
+Values below are verified against `ads.db` with `TODAY_OVERRIDE=2026-12-03` (exact LLM wording may vary slightly):
 
 | Query | Expected reply | Chart |
 |---|---|---|
-| `What is today's total spend?` | Today's total spend is `₹21,033.86` across 6 active campaigns. | None (single value) |
-| `Which campaign spent the most this week?` | *Diwali Bonanza* – `₹17,103.07` (Mon 30 Nov – 2 Dec 2026). | Bar chart (if multi-row) |
-| `Show me the top 3 campaigns by conversions yesterday` | 🥇 Search Brand – 104 · 🥈 Diwali Bonanza – 64 · 🥉 Shopping Feed – 63 | Horizontal bar chart |
-| `What is the average CPC for Summer Sale?` | Average CPC for Summer Sale is `₹5.51`. | None (single value) |
-| `Compare spend between Meta and Google for the last 7 days` | Google `₹82,096.32` vs Meta `₹68,688.29` (19% ahead). | Donut / comparison chart |
-| `How much did we spend on Search Generic in July?` | `₹1,54,665.07` | None (single value) |
+| `What is today's total spend?` | Today's total spend is `₹14,245.89` across 10 active campaigns. | None (single value) |
+| `Which campaign spent the most this week?` | *Search Generic* – `₹12,733.74` (Mon 30 Nov – 3 Dec 2026). | Bar chart (if multi-row) |
+| `Show me the top 3 campaigns by conversions yesterday` | 🥇 Search Brand – 94 · 🥈 Shopping Feed – 28 · 🥉 Diwali Bonanza – 25 | Horizontal bar chart |
+| `What is the average CPC for Summer Sale?` | Average CPC for Summer Sale is `₹5.27`. | None (single value) |
+| `Compare spend between Meta and Google for the last 7 days` | Google `₹56,697.53` vs Meta `₹44,024.74` (29% ahead). | Donut / comparison chart |
+| `How much did we spend on Search Generic in July?` | `₹1,03,037.75` | None (single value) |
 | `Show spend trend for last 14 days` | Daily spend summary across 14 days with peak/low insight. | Line chart with markers |
 | `Compare Meta vs Google spend last 7 days chart` | Platform comparison with difference & share insight. | Donut chart |
 | `Top 5 campaigns by conversions this month` | Top 5 ranked with 🥇🥈🥉 and conversion counts. | Horizontal bar chart |
 | `asdf blah` | `I didn't understand that. Could you rephrase? Type *help* to see example questions.` | None |
 
-## 6. Security Notes
+## 7. Security Notes
 - `validate_sql()` rejects empty/non-string queries, multiple statements (`;`), queries not starting with `SELECT` or `WITH`, and DDL/DML/extension keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `REPLACE`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`, `REINDEX`, `TRUNCATE`, `LOAD_EXTENSION`).
 - `run_sql()` connects to SQLite in strict read-only URI mode (`file:ads.db?mode=ro`) and caps fetched rows at 100.
 - API keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `WHATSAPP_TOKEN`) are redacted from logs via `_sanitize_text()`.
 
-## 7. Project Structure
+## 8. Project Structure
 
 | File | Purpose |
 |---|---|
-| `bot.py` | Flask app, `/webhook` & `/ask` routes, AdPulse prompts, LLM fallback chain, SQL guard, WhatsApp sender |
-| `charts.py` | Headless `matplotlib` (`Agg`) PNG chart generator (line, bar, donut) |
+| `bot.py` | Flask app, `/webhook` & `/ask` routes, Marketing Analysis Bot prompts, LLM fallback chain, SQL guard, WhatsApp sender |
+| `charts.py` | Headless `matplotlib` (`Agg`) PNG chart generator (line, bar, column, grouped, donut) |
 | `sync_meta_ads.py` | Syncs live Meta Marketing API campaigns, ad sets, and insights into `meta_ads.db` |
 | `wa_web_bot.js` | Temporary `whatsapp-web.js` bridge supporting text replies and chart images |
 | `schema.sql` | SQLite schema (`campaigns`, `ad_sets`, `daily_spends`) |
-| `gen_seed.py` | Deterministic seed generator (`random.seed(42)`, `2026-06-01` → `2026-12-02`) |
+| `gen_seed.py` | Deterministic seed generator (`random.seed(42)`, `2026-06-01` → `2026-12-03`) |
 | `seed.sql` | Generated deterministic SQLite seed data |
 | `init_db.py` | Rebuilds `ads.db` from `schema.sql` + `seed.sql` |
 | `check_db.py` | Integrity and README spot-check audit script for `ads.db` |
@@ -209,8 +212,7 @@ Values below are verified against `ads.db` with `TODAY_OVERRIDE=2026-12-02` (exa
 | `.gitignore` | Excludes `.env`, virtualenvs, caches, and logs |
 | `requirements.txt` | Python dependencies |
 
-## 8. Limitations
-- Single-turn queries only (no multi-turn conversation memory).
-- In-memory `_seen` set for webhook deduplication resets when `bot.py` restarts.
+## 9. Limitations
+- In-memory `_seen` set for webhook deduplication resets when `bot.py` restarts (per-chat conversation memory persists in MongoDB Atlas when `MONGODB_URI` is configured).
 - Uses Flask's built-in development server (use a WSGI server like Gunicorn/Waitress for production).
-- Seeded dataset covers `2026-06-01` through `2026-12-02`; set `TODAY_OVERRIDE=2026-12-02` when testing relative phrases (`today`, `yesterday`, `this week`) on later dates.
+- Seeded dataset covers `2026-06-01` through `2026-12-03`; set `TODAY_OVERRIDE=2026-12-03` when testing relative phrases (`today`, `yesterday`, `this week`) on later dates.

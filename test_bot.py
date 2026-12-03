@@ -15,6 +15,7 @@ os.environ.setdefault("LLM_PROVIDER", "gemini")
 os.environ.setdefault("TODAY_OVERRIDE", "2026-12-02")
 os.environ["META_AD_ACCOUNT_ID"] = ""
 os.environ["META_ACCESS_TOKEN"] = ""
+os.environ["MONGODB_URI"] = ""
 os.environ["DB_PATH"] = "ads.db"
 
 import bot  # noqa: E402
@@ -258,8 +259,12 @@ def test_unknown_campaign_name_empty_rows(monkeypatch):
 
 def test_unsupported_question_and_help_commands(monkeypatch):
     assert bot.answer("") == bot.FALLBACK
-    assert bot.answer("help") == bot.HELP_TEXT
-    assert bot.answer("Hi") == bot.HELP_TEXT
+    help_reply = bot.answer("help")
+    hi_reply = bot.answer("Hi")
+    for r in (help_reply, hi_reply):
+        assert "Marketing Analysis Bot" in r
+        assert "• " in r
+        assert "chart" in r.lower()
 
     monkeypatch.setattr(
         bot.client.models,
@@ -313,7 +318,7 @@ def test_validate_sql_rejects_dangerous_queries(dangerous_query):
 def test_run_sql_uses_read_only_mode():
     # Even if a query somehow tried a write or read-only violation, SQLite is opened mode=ro
     rows = bot.run_sql("SELECT COUNT(*) AS n FROM campaigns")
-    assert rows[0]["n"] == 8
+    assert rows[0]["n"] == 12
 
     # Direct check that bad SQL syntax raises sqlite3.Error and answer() catches it
     with pytest.raises(sqlite3.Error):
@@ -406,7 +411,9 @@ def test_handle_message_dedupe_and_non_text(monkeypatch):
     # Valid text message
     bot.handle_message({"id": "m2", "from": "91111", "type": "text", "text": {"body": "help"}})
     assert len(sent) == 2
-    assert sent[1] == ("91111", bot.HELP_TEXT)
+    assert sent[1][0] == "91111"
+    assert "Marketing Analysis Bot" in sent[1][1]
+    assert "• " in sent[1][1]
 
 
 def test_send_whatsapp_payload_and_redaction(monkeypatch, caplog):
@@ -758,14 +765,14 @@ def test_dynamic_schema_doc_reads_active_db(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 16. AdPulse persona replies, charts.py, and WhatsApp media upload/send
+# 16. Marketing Analysis Bot persona replies, charts.py, and WhatsApp media upload/send
 # ---------------------------------------------------------------------------
 def test_greeting_and_thanks_replies_without_llm(monkeypatch):
     mock_q2s = MagicMock(side_effect=AssertionError("LLM should not be called for greetings/thanks"))
     monkeypatch.setattr(bot, "question_to_sql", mock_q2s)
 
     hello = bot.answer("hello")
-    assert "AdPulse" in hello
+    assert "Marketing Analysis Bot" in hello
     assert "chart" in hello.lower()
 
     for phrase in ("thanks", "Thank you!", "bye", "shukriya"):
@@ -952,3 +959,255 @@ def test_handle_message_chart_upload_failure_keeps_text_reply_and_cleans_temp(mo
     assert sent_texts[0]["type"] == "text"
     assert len(created_paths) == 1
     assert not os.path.exists(created_paths[0])
+
+
+# ---------------------------------------------------------------------------
+# 17. Per-chat conversation memory, MongoDB persistence, and NLP hints
+# ---------------------------------------------------------------------------
+def test_conversation_memory_passes_history_and_resets(monkeypatch):
+    bot._memory.clear()
+    monkeypatch.setattr(bot, "MONGODB_URI", "")
+
+    calls = []
+
+    def fake_generate(model, contents, config):
+        calls.append((contents, config.system_instruction))
+        if "Rows (JSON):" in contents:
+            if "8041" in contents or "AT TF" in contents:
+                return _make_resp("👁️ *Highest Impressions Today*\n*AT TF* had *8,041* impressions today.")
+            return _make_resp("👁️ *Max Impressions Today*\n*AT TF* achieved *8,041* impressions.")
+        return _make_resp(
+            json.dumps(
+                {
+                    "sql": (
+                        "SELECT c.campaign_name, SUM(d.impressions) AS impressions "
+                        "FROM daily_spends d JOIN campaigns c ON c.campaign_id = d.campaign_id "
+                        "WHERE d.spend_date = '2026-12-02' GROUP BY c.campaign_id, c.campaign_name "
+                        "ORDER BY impressions DESC LIMIT 1"
+                    )
+                }
+            )
+        )
+
+    monkeypatch.setattr(bot.client.models, "generate_content", fake_generate)
+
+    r1 = bot.answer("What are maximum number of impression today?", session_id="pingu")
+    assert "8,041" in r1
+
+    # Second turn from same session includes turn 1 in Recent conversation
+    r2 = bot.answer("which campaaign got this many impressions?", session_id="pingu")
+    assert "AT TF" in r2
+    sql_prompt_turn2 = calls[2][0]
+    assert "Recent conversation" in sql_prompt_turn2
+    assert "What are maximum number of impression today?" in sql_prompt_turn2
+    assert "8,041" in sql_prompt_turn2
+
+    # Different session has isolated empty history
+    bot.answer("What is today's total spend?", session_id="other_user")
+    sql_prompt_other = calls[4][0]
+    assert "Recent conversation" not in sql_prompt_other
+
+    # Reset clears session history
+    reset_reply = bot.answer("reset", session_id="pingu")
+    assert "cleared" in reset_reply.lower()
+    assert bot._get_history("pingu") == []
+
+
+def test_mongodb_memory_persistence_and_reload(monkeypatch):
+    bot._memory.clear()
+    stored_memory = []
+    stored_logs = []
+
+    class FakeCollection:
+        def __init__(self, store):
+            self.store = store
+
+        def insert_one(self, doc):
+            self.store.append(doc)
+
+        def find(self, filt):
+            matched = [d for d in self.store if d.get("session_id") == filt.get("session_id")]
+
+            class Cursor:
+                def __init__(self, items):
+                    self.items = items
+
+                def sort(self, key, direction):
+                    self.items = sorted(self.items, key=lambda x: x[key], reverse=(direction == -1))
+                    return self
+
+                def limit(self, n):
+                    self.items = self.items[:n]
+                    return self
+
+                def __iter__(self):
+                    return iter(self.items)
+
+            return Cursor(matched)
+
+        def delete_many(self, filt):
+            self.store[:] = [d for d in self.store if d.get("session_id") != filt.get("session_id")]
+
+    fake_db = SimpleNamespace(
+        chat_memory=FakeCollection(stored_memory),
+        query_logs=FakeCollection(stored_logs),
+    )
+
+    class ImmediateThread:
+        def __init__(self, target, args=(), daemon=True):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(bot, "MONGODB_URI", "mongodb+srv://fake")
+    monkeypatch.setattr(bot, "_get_mongo_db", lambda: fake_db)
+    monkeypatch.setattr(bot.threading, "Thread", ImmediateThread)
+
+    bot._append_history("user_99", "total spend today?", "SELECT 1", "₹14,245.89", 1)
+    assert len(stored_memory) == 1
+    assert len(stored_logs) == 1
+
+    # Simulate process restart (clear in-memory cache) and reload from MongoDB
+    bot._memory.clear()
+    loaded = bot._get_history("user_99")
+    assert len(loaded) == 1
+    assert loaded[0]["question"] == "total spend today?"
+    assert loaded[0]["sql"] == "SELECT 1"
+
+    bot._clear_history("user_99")
+    assert stored_memory == []
+
+
+def test_fuzzy_campaign_hints():
+    # Exact name present -> no redundant hints
+    assert bot._fuzzy_campaign_hints("What is the average CPC for Summer Sale?") == []
+    # Collapsed / typo match -> suggests exact DB campaign name
+    assert "AT TF" in bot._fuzzy_campaign_hints("How much did attf spend?")
+    assert "Summer Sale" in bot._fuzzy_campaign_hints("Spend for sumer sale")
+
+
+def test_offtopic_warnings_timeout_and_zero_llm_load(monkeypatch):
+    bot._offtopic_state.clear()
+    monkeypatch.setattr(bot, "OFFTOPIC_MAX_STRIKES", 4)
+    monkeypatch.setattr(bot, "OFFTOPIC_TIMEOUT_SECS", 300)
+
+    # Ensure LLM is NEVER called for obvious off-topic questions or during timeout
+    mock_q2s = MagicMock(side_effect=AssertionError("LLM must not be called for IPL/off-topic guard"))
+    monkeypatch.setattr(bot, "question_to_sql", mock_q2s)
+
+    sid = "spammer_user"
+    r1 = bot.answer("will MI win the IPL 2026?", session_id=sid)
+    assert "Warning 1/3" in r1
+    r2 = bot.answer("tell me a joke", session_id=sid)
+    assert "Warning 2/3" in r2
+    r3 = bot.answer("what is the weather in Mumbai?", session_id=sid)
+    assert "Warning 3/3" in r3
+    r4 = bot.answer("who will win cricket world cup?", session_id=sid)
+    assert "5-minute timeout" in r4
+
+    # Subsequent messages (even valid ones!) are blocked immediately with 0 LLM/DB load
+    r5 = bot.answer("What is today's total spend?", session_id=sid)
+    assert "temporarily timed out" in r5
+    assert mock_q2s.call_count == 0
+
+    # Other users are completely unaffected
+    mock_ok = MagicMock(return_value={"sql": "SELECT ROUND(SUM(amount_spent), 2) AS total FROM daily_spends WHERE spend_date='2026-12-03'"})
+    monkeypatch.setattr(bot, "question_to_sql", mock_ok)
+    monkeypatch.setattr(bot, "rows_to_reply", MagicMock(return_value="💰 Total spend is *₹14,245.89*."))
+    assert "14,245.89" in bot.answer("What is today's total spend?", session_id="good_user")
+
+
+def test_charts_multicol_dedup_and_varied_types(tmp_path):
+    from PIL import Image
+    import charts
+
+    # 1. Multi-column breakdown where LLM hinted low-cardinality 'platform' -> should upgrade to 'campaign_name'
+    multi_rows = [
+        {"platform": "Google", "campaign_name": "Google Search Generic", "total_spend": 23843.27},
+        {"platform": "Meta", "campaign_name": "Meta Diwali Bonanza", "total_spend": 17459.79},
+        {"platform": "Google", "campaign_name": "Google Shopping Feed", "total_spend": 17351.82},
+        {"platform": "Google", "campaign_name": "Google Search Brand", "total_spend": 15502.44},
+        {"platform": "Meta", "campaign_name": "Meta Retargeting", "total_spend": 12212.00},
+        {"platform": "Meta", "campaign_name": "Meta Prospecting", "total_spend": 9410.50},
+    ]
+    bad_hint = {"type": "bar", "x": "platform", "y": "total_spend", "title": "Total Spend by Platform"}
+    x_col, y_col, overridden = charts._pick_columns(multi_rows, bad_hint)
+    assert x_col == "campaign_name"
+    assert y_col == "total_spend"
+    assert overridden is True
+    p_multi = charts.make_chart(multi_rows, hint=bad_hint, out_path=str(tmp_path / "multi.png"))
+    assert p_multi and os.path.exists(p_multi)
+    with Image.open(p_multi) as im:
+        assert im.size == (1000, 600)
+
+    # 2. Two-platform comparison auto-selects donut instead of monotonous horizontal bar
+    plat_rows = [
+        {"platform": "Google", "total_spend": 56697.53},
+        {"platform": "Meta", "total_spend": 44024.74},
+    ]
+    assert charts._choose_chart_type(plat_rows, "platform", "total_spend", {"type": "bar"}) == "donut"
+    p_donut = charts.make_chart(plat_rows, hint={"type": "bar"}, out_path=str(tmp_path / "plat_donut.png"))
+    assert p_donut and os.path.exists(p_donut)
+
+    # 3. Top 3 campaigns auto-selects vertical column chart
+    top3 = [
+        {"campaign_name": "Search Brand", "conversions": 860},
+        {"campaign_name": "Search Generic", "conversions": 234},
+        {"campaign_name": "Shopping Feed", "conversions": 227},
+    ]
+    assert charts._choose_chart_type(top3, "campaign_name", "conversions", None) == "column"
+    p_col = charts.make_chart(top3, out_path=str(tmp_path / "top3_col.png"))
+    assert p_col and os.path.exists(p_col)
+
+    # 4. Dual-metric 3-row comparison renders grouped side-by-side dual-axis bars
+    grouped_rows = [
+        {"campaign_name": "Search Brand", "total_spend": 15502.44, "conversions": 860},
+        {"campaign_name": "Search Generic", "total_spend": 23843.27, "conversions": 234},
+        {"campaign_name": "Diwali Bonanza", "total_spend": 17459.79, "conversions": 206},
+    ]
+    assert charts._choose_chart_type(grouped_rows, "campaign_name", "total_spend", None, has_second_metric=True) == "grouped"
+    p_grp = charts.make_chart(grouped_rows, out_path=str(tmp_path / "grouped.png"))
+    assert p_grp and os.path.exists(p_grp)
+    with Image.open(p_grp) as im:
+        assert im.size == (1000, 600)
+
+    # 5. Duplicate rows without finer column get summed instead of overlapping
+    agg = charts._aggregate_by_x(
+        [{"platform": "Meta", "spend": 100.0}, {"platform": "Meta", "spend": 250.0}, {"platform": "Google", "spend": 400.0}],
+        "platform",
+        ["spend"],
+    )
+    assert len(agg) == 2
+    assert {r["platform"]: r["spend"] for r in agg} == {"Meta": 350.0, "Google": 400.0}
+
+
+def test_greeting_variants_and_personalized_help_without_warning(monkeypatch):
+    bot._offtopic_state.clear()
+    bot._memory.clear()
+    mock_q2s = MagicMock(side_effect=AssertionError("LLM must not be called for greetings/acks"))
+    monkeypatch.setattr(bot, "question_to_sql", mock_q2s)
+
+    sid = "whatsapp_varun"
+    for g in ("Heyy", "Hiiii", "Namaste", "Hey bot!", "good morning"):
+        reply = bot.answer(g, session_id=sid)
+        assert "Warning" not in reply
+        assert "Marketing Analysis Bot" in reply
+        assert "chart" in reply.lower()
+
+    assert "Warning" not in bot.answer("Ok", session_id=sid)
+    assert bot.answer("Thankssss!", session_id=sid) == bot.THANKS_TEXT
+
+    # After real chat history, greeting customizes follow-ups based on user's recent chat
+    bot._append_history(
+        sid,
+        "Compare spend b/w Meta & Google for the last 7 days",
+        "SELECT platform, SUM(amount_spent) FROM daily_spends GROUP BY platform",
+        "Google spent ₹56,697.53 vs Meta ₹44,024.74",
+        2,
+    )
+    customized = bot.answer("Heyy", session_id=sid)
+    assert "Welcome back" in customized
+    assert "Warning" not in customized
+    assert "Meta" in customized or "Google" in customized
